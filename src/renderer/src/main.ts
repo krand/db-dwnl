@@ -21,6 +21,31 @@ const state: {
 }
 
 let activityRenderTimer: ReturnType<typeof setTimeout> | undefined
+let transferRefreshTimer: ReturnType<typeof setInterval> | undefined
+const speedWindowMs = 10_000
+let transferredBytes = 0
+let speedSamples: Array<{ time: number; bytes: number }> = []
+
+function resetTransferSpeed(): void {
+  transferredBytes = 0
+  speedSamples = [{ time: performance.now(), bytes: 0 }]
+}
+
+function transferSpeed(): number {
+  const now = performance.now()
+  speedSamples.push({ time: now, bytes: transferredBytes })
+  while (speedSamples.length > 1 && speedSamples[1].time <= now - speedWindowMs) speedSamples.shift()
+  const first = speedSamples[0]
+  const elapsed = now - first.time
+  return elapsed >= 1000 ? (transferredBytes - first.bytes) * 1000 / elapsed : 0
+}
+
+function remainingTime(seconds: number): string {
+  const rounded = Math.max(1, Math.ceil(seconds))
+  if (rounded < 60) return `${rounded}s`
+  if (rounded < 3600) return `${Math.floor(rounded / 60)}m ${rounded % 60}s`
+  return `${Math.floor(rounded / 3600)}h ${Math.floor(rounded % 3600 / 60)}m`
+}
 
 const bytes = (value = 0): string => {
   if (!value) return '0 B'
@@ -53,8 +78,12 @@ function nodeMarkup(node: TreeNode, depth = 0): string {
 function activityMarkup(): string {
   const { completedFiles, totalFiles, bytesDone, totalBytes } = state.progress
   const percent = totalBytes ? Math.min(100, Math.round(bytesDone / totalBytes * 100)) : 0
+  const speed = state.downloading ? transferSpeed() : 0
+  const remaining = Math.max(0, totalBytes - bytesDone)
+  const estimate = totalFiles > 0 && completedFiles === totalFiles ? 'Complete' : remaining > 0 && speed > 0 ? `~${remainingTime(remaining / speed)}` : 'Calculating…'
   return `<div class="section-head"><div><h2>Transfer progress</h2><p>${percent}% complete</p></div><strong>${percent}%</strong></div><div class="meter"><i style="width:${percent}%"></i></div>
     <div class="summary">${completedFiles} of ${totalFiles} files · ${bytes(bytesDone)} of ${bytes(totalBytes)}${state.transferMessage ? `<br />${escape(state.transferMessage)}` : ''}</div>
+    ${state.downloading ? `<div class="transfer-stats"><span>Speed <strong>${bytes(speed)}/s</strong></span><span>Time remaining <strong>${estimate}</strong></span></div>` : ''}
     <div class="log">${state.logs.length ? state.logs.slice().reverse().map((log) => `<p class="${log.type}"><b>${log.type === 'error' ? '!' : log.type === 'success' ? '✓' : '·'}</b>${escape(log.message)}</p>`).join('') : '<p class="quiet">Transfer messages will appear here.</p>'}</div>`
 }
 
@@ -174,6 +203,10 @@ async function showFolderSize(node: TreeNode): Promise<void> {
 }
 
 function addLog(event: TransferEvent): void {
+  // Skipped files advance overall progress without contributing to download speed.
+  if (state.downloading && event.bytesDone !== undefined && (event.type === 'progress' || event.type === 'success')) {
+    transferredBytes += Math.max(0, event.bytesDone - state.progress.bytesDone)
+  }
   for (const key of ['completedFiles', 'totalFiles', 'bytesDone', 'totalBytes'] as const) {
     if (event[key] !== undefined) state.progress[key] = event[key]
   }
@@ -221,10 +254,12 @@ function bindEvents(): void {
   document.querySelector('#download')?.addEventListener('click', async () => {
     if (state.busy) return
     state.busy = true; state.downloading = true; state.logs = []
+    resetTransferSpeed()
     state.progress = { completedFiles: 0, totalFiles: 0, bytesDone: 0, totalBytes: 0 }; state.transferMessage = ''; render()
+    transferRefreshTimer = setInterval(renderActivity, 1000)
     try { await window.dropboxApp.startDownload([...state.selected.values()], state.targetDirectory) }
     catch { /* The main process already supplied an actionable log event. */ }
-    finally { state.busy = false; state.downloading = false; render() }
+    finally { clearInterval(transferRefreshTimer); transferRefreshTimer = undefined; state.busy = false; state.downloading = false; render() }
   })
   document.querySelectorAll<HTMLButtonElement>('[data-expand]').forEach((button) => button.addEventListener('click', async () => {
     if (state.treeBusy || state.downloading) return

@@ -20,6 +20,7 @@ function renderer() {
   let activityRenders = 0
   let tree
   let activityHTML = ''
+  let clock = 0
   const log = { scrollTop: 0 }
   const activity = {
     querySelector: () => log,
@@ -33,7 +34,7 @@ function renderer() {
     }
   }
   const context = {
-    exports: {}, require() {},
+    exports: {}, require() {}, performance: { now: () => clock },
     setTimeout: callback => { const id = ++nextTimer; timers.set(id, callback); return id },
     clearTimeout: id => timers.delete(id),
     document: {
@@ -47,13 +48,14 @@ function renderer() {
       dropboxApp: { onProgress() {}, getSettings: () => new Promise(() => {}) }
     }
   }
-  vm.runInNewContext(compile('src/renderer/src/main.ts') + '\nglobalThis.api = { state, addLog, render };', context)
+  vm.runInNewContext(compile('src/renderer/src/main.ts') + '\nglobalThis.api = { state, addLog, render, renderActivity, resetTransferSpeed };', context)
   return {
     ...context.api, timers, windowEvents, documentEvents, document: context.document, log,
     get tree() { return tree },
     get appRenders() { return appRenders },
     get activityRenders() { return activityRenders },
     get html() { return activityHTML },
+    advance(ms) { clock += ms },
     flush() { for (const callback of [...timers.values()]) callback() }
   }
 }
@@ -77,6 +79,39 @@ test('chunk bursts update only the activity panel and preserve completed-file me
   assert.match(ui.html, /Downloading second.txt/)
   assert.match(ui.html, /1 of 2 files/)
   assert.equal(ui.timers.size, 0)
+})
+
+test('speed and ETA use downloaded bytes, exclude skipped files, and decay during stalls', () => {
+  const ui = renderer()
+  ui.state.downloading = true
+  ui.resetTransferSpeed()
+  ui.renderActivity()
+  assert.match(ui.html, /Speed <strong>0 B\/s/)
+  assert.match(ui.html, /Time remaining <strong>Calculating…/)
+
+  ui.advance(1000)
+  ui.addLog({ type: 'progress', message: 'Downloading file', bytesDone: 1024 ** 2, totalBytes: 10 * 1024 ** 2, totalFiles: 3 })
+  ui.flush()
+  assert.match(ui.html, /Speed <strong>1\.0 MB\/s/)
+  assert.match(ui.html, /Time remaining <strong>~9s/)
+
+  ui.addLog({ type: 'info', message: 'Skipped existing file', bytesDone: 5 * 1024 ** 2, completedFiles: 1 })
+  ui.flush()
+  assert.match(ui.html, /Speed <strong>1\.0 MB\/s/)
+  assert.match(ui.html, /Time remaining <strong>~5s/)
+
+  for (let i = 0; i < 10; i++) { ui.advance(1000); ui.renderActivity() }
+  assert.match(ui.html, /Speed <strong>0 B\/s/)
+  assert.match(ui.html, /Time remaining <strong>Calculating…/)
+  assert.doesNotMatch(ui.html, /Infinity|NaN/)
+
+  ui.state.downloading = false
+  ui.render()
+  assert.doesNotMatch(ui.html, /Time remaining/)
+  ui.state.downloading = true
+  ui.resetTransferSpeed()
+  ui.renderActivity()
+  assert.match(ui.html, /Speed <strong>0 B\/s/)
 })
 
 test('reactivating the window immediately paints the latest progress', () => {
